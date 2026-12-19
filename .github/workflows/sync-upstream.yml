@@ -1,0 +1,96 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream code and tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UPSTREAM="https://github.com/dujiao-next/dujiao-next.git"
+          TARGET="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          cp .github/workflows/sync-upstream.yml /tmp/sync-upstream.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream --tags
+
+          git checkout -B main upstream/main
+
+          # Keep only this dedicated sync workflow; discard upstream CI/release workflows.
+          rm -rf .github/workflows
+          mkdir -p .github/workflows
+          cp /tmp/sync-upstream.yml .github/workflows/sync-upstream.yml
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: preserve fork upstream sync workflow"
+          fi
+
+          git remote set-url origin "$TARGET"
+          git push origin main --force
+          # Do not push upstream tag objects: their historical trees contain
+          # upstream workflow files, which GitHub blocks for GITHUB_TOKEN.
+
+      - name: Mirror upstream releases and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_REPO="dujiao-next/dujiao-next"
+          TARGET_REPO="${GITHUB_REPOSITORY}"
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
+            | jq -s 'add | .[] | @base64' > "$WORKDIR/releases.txt"
+
+          while IFS= read -r encoded; do
+            [ -n "$encoded" ] || continue
+            release="$(printf '%s' "$encoded" | base64 --decode)"
+            tag="$(jq -r '.tag_name' <<< "$release")"
+            title="$(jq -r '.name // .tag_name' <<< "$release")"
+            body="$(jq -r '.body // ""' <<< "$release")"
+            draft="$(jq -r '.draft' <<< "$release")"
+            prerelease="$(jq -r '.prerelease' <<< "$release")"
+
+            [ "$draft" = "false" ] || continue
+            if gh release view "$tag" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+              continue
+            fi
+
+            dir="$WORKDIR/$tag"
+            mkdir -p "$dir"
+            gh release download "$tag" --repo "$UPSTREAM_REPO" --dir "$dir" || true
+
+            target_sha="$(git rev-parse "$tag^{commit}")"
+            args=("$tag" --repo "$TARGET_REPO" --target "$target_sha" --title "$title" --notes "$body")
+            [ "$prerelease" = "true" ] && args+=(--prerelease)
+            gh release create "${args[@]}"
+
+            files=("$dir"/*)
+            if [ -e "${files[0]}" ]; then
+              gh release upload "$tag" "${files[@]}" --repo "$TARGET_REPO"
+            fi
+          done < "$WORKDIR/releases.txt"
